@@ -19,12 +19,14 @@ import type { EndpointDefaults, OctokitResponse } from "@octokit/types";
 const regex = routeMatcher(triggersNotificationPaths);
 const triggersNotification = regex.test.bind(regex);
 
-const groups: Groups = {};
+type SharedGroups = { groups: Groups; clients: number };
+let shared: SharedGroups | undefined;
 
 const createGroups = function (
   Bottleneck: typeof TBottleneck,
   common: CreateGroupsCommon,
-) {
+): Groups {
+  const groups: Groups = {};
   groups.global = new Bottleneck.Group({
     id: "octokit-global",
     maxConcurrent: 10,
@@ -53,6 +55,7 @@ const createGroups = function (
     minTime: 3000,
     ...common,
   });
+  return groups;
 };
 
 export function throttling(octokit: Octokit, octokitOptions: OctokitOptions) {
@@ -64,7 +67,11 @@ export function throttling(octokit: Octokit, octokitOptions: OctokitOptions) {
     connection,
   } = octokitOptions.throttle || {};
   if (!enabled) {
-    return {};
+    return {
+      throttle: {
+        cleanup: async () => {},
+      },
+    };
   }
   const common: CreateGroupsCommon = { timeout };
   if (typeof connection !== "undefined") {
@@ -106,6 +113,7 @@ export function throttling(octokit: Octokit, octokitOptions: OctokitOptions) {
   // instantiation to the first request, where execution is guaranteed to be
   // inside a handler.
   // https://github.com/octokit/plugin-throttling.js/issues/794
+  let active: SharedGroups | undefined;
   let initialized = false;
   const initializeBottleneck = () => {
     if (initialized) {
@@ -113,9 +121,10 @@ export function throttling(octokit: Octokit, octokitOptions: OctokitOptions) {
     }
     initialized = true;
 
-    if (groups.global == null) {
-      createGroups(Bottleneck, common);
-    }
+    shared ??= { groups: createGroups(Bottleneck, common), clients: 0 };
+    active = shared;
+    active.clients++;
+    const { groups } = active;
     // Defaults from `groups`, but only where the caller didn't already
     // supply a custom Group via `octokitOptions.throttle` (e.g.
     // `throttle: { write: new Bottleneck.Group({ minTime: 50 }) }`).
@@ -227,8 +236,43 @@ export function throttling(octokit: Octokit, octokitOptions: OctokitOptions) {
     return wrapRequest(state, request, options);
   });
 
-  return {};
+  return {
+    throttle: {
+      cleanup: async () => {
+        const owned = active;
+        active = undefined;
+        // A previous global cleanup may have detached this client's groups.
+        if (owned && owned === shared && --owned.clients === 0) {
+          await cleanup();
+        }
+      },
+    },
+  };
 }
+
+export async function cleanup() {
+  if (!shared) {
+    return;
+  }
+  // Detach before awaiting disconnects so new clients get fresh groups.
+  const ownedGroups = Object.values(shared.groups);
+  shared = undefined;
+
+  const results = await Promise.allSettled(
+    ownedGroups.map(async (group) => {
+      // @ts-expect-error Bottleneck omits this interval from its public types.
+      clearInterval(group.interval);
+      group.removeAllListeners();
+      await group.disconnect();
+    }),
+  );
+
+  const rejected = results.find((result) => result.status === "rejected");
+  if (rejected) {
+    throw rejected.reason;
+  }
+}
+
 throttling.VERSION = VERSION;
 throttling.triggersNotification = triggersNotification;
 

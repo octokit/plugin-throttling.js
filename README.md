@@ -94,6 +94,29 @@ async function createIssueOnAllRepos(org) {
 
 Pass `{ throttle: { enabled: false } }` to disable this plugin.
 
+### Cleanup
+
+Once all requests on a client have finished, call `await octokit.throttle.cleanup()` to release its share of the plugin's timers. This is useful in Deno tests that check for open resources. For example, with `MyOctokit` defined above, this test uses a mock response and needs no network access.
+
+```ts
+Deno.test("Octokit releases its timers", async () => {
+  const octokit = new MyOctokit({
+    request: { fetch: async () => Response.json({}) },
+    throttle: {
+      onRateLimit: () => false,
+      onSecondaryRateLimit: () => false,
+    },
+  });
+  try {
+    await octokit.request("GET /meta");
+  } finally {
+    await octokit.throttle.cleanup();
+  }
+});
+```
+
+Clients share groups. The last client to call cleanup releases them. If you manage all clients together, you can instead import `cleanup` from `@octokit/plugin-throttling` and call `await cleanup()` once after all clients finish. Only use these methods for final teardown. Do not reuse a client after cleanup. You remain responsible for any groups or connections you supplied.
+
 ### Clustering
 
 Enabling Clustering support ensures that your application will not go over rate limits **across Octokit instances and across Nodejs processes**.
